@@ -1,98 +1,83 @@
-#!/bin/bash 
+#!/bin/bash
 #SBATCH --job-name=vlm_eval
 #SBATCH --account=MST114205
-#SBATCH --partition=normal2
+#SBATCH --partition=dev
 #SBATCH --gres=gpu:1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=6
 #SBATCH --mem=64G
-#SBATCH --time=2-00:00:00
+#SBATCH --time=2:00:00
 #SBATCH -o outputs/slurm/%x_%j.out
 #SBATCH -e outputs/slurm/%x_%j.err
 
 set -euo pipefail
 
 # ==============================
-# 1. 環境設定（沿用 cobra_1115 設定）
+# 1. Runtime environment
 # ==============================
 module load cuda/12.4
 
-# conda activate under nounset-safe wrapper
+# conda activate (nounset-safe)
 set +u
 source /work/asdf1234/miniconda3/etc/profile.d/conda.sh
 conda activate cobra
 set -u
 
-# 避免 nounset 打壞某些 script
 export ADDR2LINE=${ADDR2LINE:-$(command -v addr2line || true)}
 export TOKENIZERS_PARALLELISM=false
 export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-6}"
 
-# ===== Quantized Cobra 必備 =====
-# cobra_1115 專案位置
+# ==============================
+# 2. Cobra repo wiring
+# ==============================
+
+# cobra_1115 project root (required for fake-quant)
 export COBRA_1115_ROOT="${COBRA_1115_ROOT:-/work/asdf1234/cobra_1115}"
 export PYTHONPATH="${COBRA_1115_ROOT}:${PYTHONPATH:-}"
 
-# base float model（給 cobra.load(base_id) 用）
+# base float model id (for cobra.load)
 export COBRA_MODEL_BASE_ID="${COBRA_MODEL_BASE_ID:-cobra+3b}"
 
-# BITS：控制 W_bits / A_bits，會灌進 MODEL_ID
-# 例：BITS=W8A8 → "cobra+3b-ptq-w8a8-fake"
-export BITS="${BITS:-W4A4}"
+# Baseline:
+#   - weights: fake-quant (W8/W4/W2)
+#   - activations: float (no pct_hi_lo, no rotation, no fusion)
+export BACKEND="${BACKEND:-fake}"   # float | fake
+export BITS="${BITS:-W8}"           # W8 | W4 | W2 (legacy W8A8 accepted)
 
-# BACKEND：
-#   float = 不量化，直接用 CobraVLM（MODEL_ID=cobra+3b）
-#   fake  = fake-quant backend（low-bit semantics simulated in float）
-export BACKEND="${BACKEND:-fake}"
-
-# ==============================
-# PTQ_STAGE: 1 => Stage 1 W-only baseline
-# ==============================
-export PTQ_STAGE="${PTQ_STAGE:-1}"
-
-# -----------------------------
-# Preflight checks (fail-fast)
-# Stage 1: pct_hi_lo is NOT required
-# -----------------------------
-if [[ "${BACKEND}" == "fake" ]]; then
-  if [[ "${PTQ_STAGE}" != "1" ]]; then
-    PCT_HI_LO_PATH="${COBRA_1115_ROOT}/outputs/quantize/pct_hi_lo_${BITS}.pt"
-    if [[ ! -f "${PCT_HI_LO_PATH}" ]]; then
-      echo "[ERROR] Missing pct_hi_lo file for BITS=${BITS}: ${PCT_HI_LO_PATH}"
-      echo "Run cobra_1115_ptq.sh first with the same BITS, e.g.:"
-      echo "BITS=${BITS} SMOKE=0 MODE=calibrate ./cobra_1115_ptq.sh"
-      exit 2
-    fi
-  else
-    echo "[Stage 1] Skip pct_hi_lo preflight check (activation remains float)."
-  fi
-fi
-
-# ==============================
-# ROTATION_MODE: Stage 1 forces none
-# ==============================
-if [[ "${PTQ_STAGE}" == "1" ]]; then
-  export ROTATION_MODE="none"
-else
-  export ROTATION_MODE="${ROTATION_MODE:-hk}"
-fi
-
-# 統一給 cobra_1115 runtime 使用的 env key
-export COBRA_PROJECTOR_ROTATION_MODE="${ROTATION_MODE}"
-
-# 僅允許 float/fake；int 在此 repo 與 cobra_1115 refactor 中皆不支援
 BACKEND_LOWER="$(echo "${BACKEND}" | tr 'A-Z' 'a-z')"
 case "${BACKEND_LOWER}" in
-  float|fake)
-    ;;
+  float|fake) ;;
   *)
     echo "[ERROR] Unsupported BACKEND='${BACKEND}'. Only BACKEND=float|fake is supported." >&2
     exit 1
     ;;
 esac
 
+# Normalize BITS -> "W{2|4|8}"
+# Accept legacy forms: W8A8 / w4a4 / W2A2 ...
+BITS_UPPER="$(echo "${BITS}" | tr 'a-z' 'A-Z')"
+if [[ "${BITS_UPPER}" =~ ^W([0-9]+)$ ]]; then
+  W_BITS="${BASH_REMATCH[1]}"
+elif [[ "${BITS_UPPER}" =~ ^W([0-9]+)A([0-9]+)$ ]]; then
+  W_BITS="${BASH_REMATCH[1]}"
+else
+  echo "[ERROR] Invalid BITS='${BITS}'. Use W8/W4/W2 (legacy W8A8 accepted)." >&2
+  exit 1
+fi
+
+case "${W_BITS}" in
+  2|4|8) ;;
+  *)
+    echo "[ERROR] Unsupported weight bits W${W_BITS}. Use W8/W4/W2." >&2
+    exit 1
+    ;;
+esac
+
+BITS_STAGE1="W${W_BITS}"
+BITS_LOWER="$(echo "${BITS_STAGE1}" | tr 'A-Z' 'a-z')"
+
 # ==============================
-# 2. 專案位置
+# 3. Project roots
 # ==============================
 
 VLM_ROOT="${VLM_ROOT:-/work/asdf1234/vlm-evaluation}"
@@ -102,69 +87,95 @@ mkdir -p outputs/slurm
 mkdir -p results
 
 # ==============================
-# 3. 控制參數
+# 4. Controls
 # ==============================
 
-# MODE:
-#   prepare  = 只下載 / 準備 dataset
-#   evaluate = 只跑 scripts/evaluate.py
-#   score    = 只跑 scripts/score.py
-#   full     = 依序 prepare + evaluate + score
-MODE="${MODE:-score}"
+MODE="${MODE:-full}"  # prepare | evaluate | score | full
 
 DATA_ROOT="${DATA_ROOT:-/work/asdf1234/datasets}"
-# Dataset family（給 scripts/datasets/prepare.py 用）
 DATASET_FAMILY="${DATASET_FAMILY:-text-vqa}"
-
-# DatasetRegistry 的 enum key（給 evaluate/score 用）
 DATASET_KEY="${DATASET_KEY:-TEXTVQA_SLIM}"
 
-# Model family（目前只用 cobra）
 MODEL_FAMILY="${MODEL_FAMILY:-cobra}"
 
-# 根據 BACKEND / BITS 產生 MODEL_ID
+# MODEL_ID:
 #   float: cobra+3b
-#   fake : cobra+3b-ptq-w8a8-fake
-BITS_LOWER="$(echo "${BITS}" | tr 'A-Z' 'a-z')"
-
+#   fake : cobra+3b-ptq-w8-fake   (W-only)
 case "${BACKEND_LOWER}" in
   float)
     MODEL_ID="${MODEL_ID:-${COBRA_MODEL_BASE_ID}}"
-    ;;
-  fake)
-    MODEL_ID="${MODEL_ID:-${COBRA_MODEL_BASE_ID}-ptq-${BITS_LOWER}-${BACKEND_LOWER}}"
-    ;;
-esac
-
-# run_dir / model_dir:
-#   - fake：給 QuantizedCobraVLM 用來找 outputs/quantize/*（pct_hi_lo）
-#   - float：不需要，讓 cobra.load() 直接用 HF model_id
-case "${BACKEND_LOWER}" in
-  float)
     MODEL_DIR=""
     ;;
   fake)
+    MODEL_ID="${MODEL_ID:-${COBRA_MODEL_BASE_ID}-ptq-${BITS_LOWER}-${BACKEND_LOWER}}"
     MODEL_DIR="${MODEL_DIR:-${COBRA_1115_ROOT}}"
     ;;
 esac
 
-# 結果輸出根目錄
 RESULTS_DIR="${RESULTS_DIR:-results}"
-
-# HF token 文字檔位置（內容為一行 HF access token）
 HF_TOKEN_PATH="${HF_TOKEN_PATH:-${VLM_ROOT}/.hf_token}"
-
-COBRA_FUSION_ROTATION_MODE="${COBRA_FUSION_ROTATION_MODE:-none}"
-COBRA_FUSION_ROTATION_ABSORB="${COBRA_FUSION_ROTATION_ABSORB:-0}"
-COBRA_DEBUG_FLOW="${COBRA_DEBUG_FLOW:-0}"
 
 export MODE DATA_ROOT DATASET_FAMILY DATASET_KEY
 export MODEL_FAMILY MODEL_ID MODEL_DIR
 export RESULTS_DIR HF_TOKEN_PATH
-export BITS BACKEND COBRA_MODEL_BASE_ID COBRA_1115_ROOT
-export COBRA_FUSION_ROTATION_MODE=hk
-export COBRA_FUSION_ROTATION_ABSORB=1
-export COBRA_DEBUG_FLOW
+export BITS="${BITS_STAGE1}" BACKEND COBRA_MODEL_BASE_ID COBRA_1115_ROOT
+
+# ==============================
+# 4.5 Optional LLM mixer rotation controls (default OFF)
+# ==============================
+# Enable by setting:
+#   export COBRA_LLM_MIXER_ROTATE=1
+#
+# Optional knobs:
+#   COBRA_LLM_MIXER_ACT_KLT=1                 # enable act-KLT (IN side)
+#   COBRA_LLM_MIXER_OUT_TRANSFORM=1           # enable output-side transform (requires OUT payload)
+#   COBRA_LLM_MIXER_BLOCK=512                 # block size
+#   ACT_KLT_OUTPROJ_IN=/path/to/in.pt         # required if ACT_KLT=1
+#   ACT_KLT_OUTPROJ_OUT=/path/to/out.pt       # required if OUT_TRANSFORM=1
+#   COBRA_LLM_MIXER_TARGETS=out_proj          # keep default
+#   COBRA_LLM_MIXER_KLT_DTYPE=fp32|fp16       # optional (fp32 default)
+#
+# Strongly recommended when rotation is enabled:
+#   COBRA_DISABLE_MAMBA_FAST_PATH=1           # avoids bypassing nn.Linear hooks
+#
+export COBRA_LLM_MIXER_ROTATE="${COBRA_LLM_MIXER_ROTATE:-0}"
+
+if [[ "${COBRA_LLM_MIXER_ROTATE}" == "1" ]]; then
+  export COBRA_LLM_MIXER_HADAMARD="${COBRA_LLM_MIXER_HADAMARD:-1}"
+  export COBRA_LLM_MIXER_TARGETS="${COBRA_LLM_MIXER_TARGETS:-out_proj}"
+  export COBRA_LLM_MIXER_BLOCK="${COBRA_LLM_MIXER_BLOCK:-512}"
+
+  # act-KLT (IN)
+  export COBRA_LLM_MIXER_ACT_KLT="${COBRA_LLM_MIXER_ACT_KLT:-0}"
+  if [[ "${COBRA_LLM_MIXER_ACT_KLT}" == "1" ]]; then
+    export ACT_KLT_OUTPROJ_IN="${ACT_KLT_OUTPROJ_IN:-${COBRA_1115_ROOT}/outputs/quantize/act_klt_outproj_in_bs${COBRA_LLM_MIXER_BLOCK}/act_klt_outproj_in.pt}"
+  fi
+
+  # output-side transform (optional)
+  export COBRA_LLM_MIXER_OUT_TRANSFORM="${COBRA_LLM_MIXER_OUT_TRANSFORM:-0}"
+  if [[ "${COBRA_LLM_MIXER_OUT_TRANSFORM}" == "1" ]]; then
+    export ACT_KLT_OUTPROJ_OUT="${ACT_KLT_OUTPROJ_OUT:-${COBRA_1115_ROOT}/outputs/quantize/act_klt_outproj_out_bs${COBRA_LLM_MIXER_BLOCK}/act_klt_outproj_out.pt}"
+  fi
+
+  # ensure mamba slow path so hooks are honored
+  export COBRA_DISABLE_MAMBA_FAST_PATH="${COBRA_DISABLE_MAMBA_FAST_PATH:-1}"
+
+  echo "[INFO] COBRA_LLM_MIXER_ROTATE=1"
+  echo "[INFO] COBRA_LLM_MIXER_HADAMARD=${COBRA_LLM_MIXER_HADAMARD}"
+  echo "[INFO] COBRA_LLM_MIXER_TARGETS=${COBRA_LLM_MIXER_TARGETS}"
+  echo "[INFO] COBRA_LLM_MIXER_BLOCK=${COBRA_LLM_MIXER_BLOCK}"
+  echo "[INFO] COBRA_LLM_MIXER_ACT_KLT=${COBRA_LLM_MIXER_ACT_KLT}"
+  if [[ "${COBRA_LLM_MIXER_ACT_KLT}" == "1" ]]; then
+    echo "[INFO] ACT_KLT_OUTPROJ_IN=${ACT_KLT_OUTPROJ_IN}"
+  fi
+  echo "[INFO] COBRA_LLM_MIXER_OUT_TRANSFORM=${COBRA_LLM_MIXER_OUT_TRANSFORM}"
+  if [[ "${COBRA_LLM_MIXER_OUT_TRANSFORM}" == "1" ]]; then
+    echo "[INFO] ACT_KLT_OUTPROJ_OUT=${ACT_KLT_OUTPROJ_OUT}"
+  fi
+  echo "[INFO] COBRA_DISABLE_MAMBA_FAST_PATH=${COBRA_DISABLE_MAMBA_FAST_PATH}"
+else
+  echo "[INFO] COBRA_LLM_MIXER_ROTATE=0"
+fi
 
 echo "[INFO] MODE=${MODE}"
 echo "[INFO] DATASET_FAMILY=${DATASET_FAMILY}, DATASET_KEY=${DATASET_KEY}"
@@ -175,10 +186,10 @@ echo "[INFO] RESULTS_DIR=${RESULTS_DIR}"
 echo "[INFO] HF_TOKEN_PATH=${HF_TOKEN_PATH}"
 echo "[INFO] VLM_ROOT=${VLM_ROOT}"
 echo "[INFO] COBRA_1115_ROOT=${COBRA_1115_ROOT}"
-echo "[INFO] BITS=${BITS}, BACKEND=${BACKEND}, ROTATION_MODE=${ROTATION_MODE}"
+echo "[INFO] BACKEND=${BACKEND}, BITS=${BITS}"
 
 # ==============================
-# 4. Dataset 準備（scripts/datasets/prepare.py）
+# 5. Dataset prepare (scripts/datasets/prepare.py)
 # ==============================
 if [[ "${MODE}" == "prepare" || "${MODE}" == "full" ]]; then
   echo "[STEP] Running vlm-evaluation dataset prepare (family=${DATASET_FAMILY})..."
@@ -193,7 +204,6 @@ dataset_family = os.environ.get("DATASET_FAMILY", "vqa-v2")
 data_root = Path(os.environ.get("DATA_ROOT", "/work/asdf1234/datasets"))
 hf_token_path = Path(os.environ.get("HF_TOKEN_PATH", ".hf_token"))
 
-# 防呆：token 檔必須存在
 if not hf_token_path.is_file():
     raise SystemExit(
         f"[ERROR] HF token file not found: {hf_token_path}\n"
@@ -213,7 +223,7 @@ PY
 fi
 
 # ==============================
-# 5. Evaluate（scripts/evaluate.py）
+# 6. Evaluate (scripts/evaluate.py)
 # ==============================
 if [[ "${MODE}" == "evaluate" || "${MODE}" == "full" ]]; then
   echo "[STEP] Running vlm-evaluation evaluate.py ..."
@@ -234,23 +244,20 @@ model_dir_str = os.environ.get("MODEL_DIR", "").strip()
 results_dir = Path(os.environ.get("RESULTS_DIR", "results"))
 hf_token_path = Path(os.environ.get("HF_TOKEN_PATH", ".hf_token"))
 
-# 這裡不要讀檔，直接把 Path 丟給 EvaluationConfig
 hf_token = hf_token_path
 
-# 1) 建立 DatasetConfig
 try:
     ds_enum = DatasetRegistry[dataset_key]
 except KeyError as e:
     raise SystemExit(
         f"[ERROR] Unknown DATASET_KEY={dataset_key!r}. "
-        f"請確認 vlm_eval/conf/datasets.py 裡的 DatasetRegistry。"
+        f"Please verify DatasetRegistry in vlm_eval/conf/datasets.py."
     ) from e
 
 ds_cls = DatasetConfig.get_choice_class(ds_enum.dataset_id)
 dataset_cfg = ds_cls()
 dataset_cfg.root_dir = data_root
 
-# 2) 建立 EvaluationConfig
 model_dir = Path(model_dir_str) if model_dir_str else None
 
 cfg = EvaluationConfig(
@@ -259,7 +266,7 @@ cfg = EvaluationConfig(
     model_id=model_id,
     model_dir=model_dir,
     results_dir=results_dir,
-    hf_token=hf_token,  # 這裡是 Path，不是字串 token
+    hf_token=hf_token,
 )
 
 evaluate(cfg)
@@ -269,46 +276,83 @@ PY
 fi
 
 # ==============================
-# 6. Score（scripts/score.py）
+# 7. Score (scripts/score.py)
 # ==============================
 if [[ "${MODE}" == "score" || "${MODE}" == "full" ]]; then
   echo "[STEP] Running vlm-evaluation score.py ..."
 
   python - << 'PY'
 import os
+import inspect
 from pathlib import Path
 
-from vlm_eval.conf.datasets import DatasetConfig, DatasetRegistry
 from scripts.score import ScoreConfig, score
+from vlm_eval.conf.datasets import DatasetConfig, DatasetRegistry
 
 dataset_key = os.environ.get("DATASET_KEY", "VQAv2_FULL")
-data_root = Path(os.environ.get("DATA_ROOT", "/work/asdf1234/datasets"))
-model_id = os.environ.get("MODEL_ID", "cobra+3b")
 results_dir = Path(os.environ.get("RESULTS_DIR", "results"))
+model_id = os.environ.get("MODEL_ID", "cobra+3b")
+data_root = Path(os.environ.get("DATA_ROOT", "/work/asdf1234/datasets"))
+
+sig = inspect.signature(ScoreConfig)
+params = sig.parameters
+
+kwargs = {}
+
+def _build_dataset_cfg(key: str):
+    try:
+        ds_enum = DatasetRegistry[key]
+    except KeyError as e:
+        raise SystemExit(
+            f"[ERROR] Unknown DATASET_KEY={key!r}. "
+            f"Please verify DatasetRegistry in vlm_eval/conf/datasets.py."
+        ) from e
+
+    ds_cls = DatasetConfig.get_choice_class(ds_enum.dataset_id)
+    cfg = ds_cls()
+    cfg.root_dir = data_root
+    return cfg
+
+# dataset selector (API differs across repo revisions)
+# Prefer passing DatasetConfig instance when possible; score.py often expects cfg.dataset.dataset_id
+if "dataset" in params:
+    kwargs["dataset"] = _build_dataset_cfg(dataset_key)
+elif "dataset_key" in params:
+    kwargs["dataset_key"] = dataset_key
+elif "dataset_name" in params:
+    kwargs["dataset_name"] = dataset_key
+elif "dataset_id" in params:
+    kwargs["dataset_id"] = dataset_key
+
+# results dir (API differs across repo revisions)
+if "results_dir" in params:
+    kwargs["results_dir"] = results_dir
+elif "root_dir" in params:
+    kwargs["root_dir"] = results_dir
+elif "results_root" in params:
+    kwargs["results_root"] = results_dir
+elif "predictions_dir" in params:
+    kwargs["predictions_dir"] = results_dir
+
+# model selector (API differs across repo revisions)
+if "model_id" in params:
+    kwargs["model_id"] = model_id
+elif "model" in params:
+    kwargs["model"] = model_id
 
 try:
-    ds_enum = DatasetRegistry[dataset_key]
-except KeyError as e:
+    cfg = ScoreConfig(**kwargs)
+except TypeError as e:
     raise SystemExit(
-        f"[ERROR] Unknown DATASET_KEY={dataset_key!r}. "
-        f"請確認 vlm_eval/conf/datasets.py 裡的 DatasetRegistry。"
-    ) from e
-
-ds_cls = DatasetConfig.get_choice_class(ds_enum.dataset_id)
-dataset_cfg = ds_cls()
-dataset_cfg.root_dir = data_root
-
-cfg = ScoreConfig(
-    dataset=dataset_cfg,
-    model_id=model_id,
-    results_dir=results_dir,
-)
+        "[ERROR] Failed to construct ScoreConfig with inferred kwargs.\n"
+        f"  inferred kwargs={kwargs}\n"
+        f"  ScoreConfig signature={sig}\n"
+        f"  original error: {e}"
+    )
 
 score(cfg)
 PY
 
-  echo "[STEP] Score finished for MODEL_ID=${MODEL_ID}, DATASET_KEY=${DATASET_KEY}"
+  echo "[STEP] Score finished for DATASET_KEY=${DATASET_KEY}"
 fi
-
-echo "[DONE] vlm-evaluation pipeline complete (MODE=${MODE}, MODEL_ID=${MODEL_ID}, BACKEND=${BACKEND}, BITS=${BITS})."
-
+echo "[INFO] vlm-evaluation script completed."
