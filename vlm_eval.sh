@@ -42,7 +42,7 @@ export COBRA_MODEL_BASE_ID="${COBRA_MODEL_BASE_ID:-cobra+3b}"
 #   - weights: fake-quant (W8/W4/W2)
 #   - activations: float (no pct_hi_lo, no rotation, no fusion)
 export BACKEND="${BACKEND:-fake}"   # float | fake
-export BITS="${BITS:-W8}"           # W8 | W4 | W2 (legacy W8A8 accepted)
+export BITS="${BITS:-W8}"           # e.g., W8 | W4 | W2 | W4A8 | A8 (passed through as-is)
 
 BACKEND_LOWER="$(echo "${BACKEND}" | tr 'A-Z' 'a-z')"
 case "${BACKEND_LOWER}" in
@@ -53,28 +53,9 @@ case "${BACKEND_LOWER}" in
     ;;
 esac
 
-# Normalize BITS -> "W{2|4|8}"
-# Accept legacy forms: W8A8 / w4a4 / W2A2 ...
-BITS_UPPER="$(echo "${BITS}" | tr 'a-z' 'A-Z')"
-if [[ "${BITS_UPPER}" =~ ^W([0-9]+)$ ]]; then
-  W_BITS="${BASH_REMATCH[1]}"
-elif [[ "${BITS_UPPER}" =~ ^W([0-9]+)A([0-9]+)$ ]]; then
-  W_BITS="${BASH_REMATCH[1]}"
-else
-  echo "[ERROR] Invalid BITS='${BITS}'. Use W8/W4/W2 (legacy W8A8 accepted)." >&2
-  exit 1
-fi
-
-case "${W_BITS}" in
-  2|4|8) ;;
-  *)
-    echo "[ERROR] Unsupported weight bits W${W_BITS}. Use W8/W4/W2." >&2
-    exit 1
-    ;;
-esac
-
-BITS_STAGE1="W${W_BITS}"
-BITS_LOWER="$(echo "${BITS_STAGE1}" | tr 'A-Z' 'a-z')"
+# Keep BITS as a single source of truth (no normalization here).
+# Downstream (vlm_eval/models/quant_cobra.py + cobra runtime) will interpret it.
+BITS_TAG="$(echo "${BITS}" | tr 'A-Z' 'a-z')"
 
 # ==============================
 # 3. Project roots
@@ -100,14 +81,14 @@ MODEL_FAMILY="${MODEL_FAMILY:-cobra}"
 
 # MODEL_ID:
 #   float: cobra+3b
-#   fake : cobra+3b-ptq-w8-fake   (W-only)
+#   fake : cobra+3b-ptq-w8-fake   (bits tag derived from BITS)
 case "${BACKEND_LOWER}" in
   float)
     MODEL_ID="${MODEL_ID:-${COBRA_MODEL_BASE_ID}}"
     MODEL_DIR=""
     ;;
   fake)
-    MODEL_ID="${MODEL_ID:-${COBRA_MODEL_BASE_ID}-ptq-${BITS_LOWER}-${BACKEND_LOWER}}"
+    MODEL_ID="${MODEL_ID:-${COBRA_MODEL_BASE_ID}-ptq-${BITS_TAG}-${BACKEND_LOWER}}"
     MODEL_DIR="${MODEL_DIR:-${COBRA_1115_ROOT}}"
     ;;
 esac
@@ -118,7 +99,7 @@ HF_TOKEN_PATH="${HF_TOKEN_PATH:-${VLM_ROOT}/.hf_token}"
 export MODE DATA_ROOT DATASET_FAMILY DATASET_KEY
 export MODEL_FAMILY MODEL_ID MODEL_DIR
 export RESULTS_DIR HF_TOKEN_PATH
-export BITS="${BITS_STAGE1}" BACKEND COBRA_MODEL_BASE_ID COBRA_1115_ROOT
+export BITS BACKEND COBRA_MODEL_BASE_ID COBRA_1115_ROOT
 
 # ==============================
 # 4.5 Optional LLM mixer rotation controls (default OFF)
@@ -138,7 +119,7 @@ export BITS="${BITS_STAGE1}" BACKEND COBRA_MODEL_BASE_ID COBRA_1115_ROOT
 # Strongly recommended when rotation is enabled:
 #   COBRA_DISABLE_MAMBA_FAST_PATH=1           # avoids bypassing nn.Linear hooks
 #
-export COBRA_LLM_MIXER_ROTATE="${COBRA_LLM_MIXER_ROTATE:-0}"
+export COBRA_LLM_MIXER_ROTATE="${COBRA_LLM_MIXER_ROTATE:-1}"
 
 if [[ "${COBRA_LLM_MIXER_ROTATE}" == "1" ]]; then
   export COBRA_LLM_MIXER_HADAMARD="${COBRA_LLM_MIXER_HADAMARD:-1}"
@@ -146,7 +127,7 @@ if [[ "${COBRA_LLM_MIXER_ROTATE}" == "1" ]]; then
   export COBRA_LLM_MIXER_BLOCK="${COBRA_LLM_MIXER_BLOCK:-512}"
 
   # act-KLT (IN)
-  export COBRA_LLM_MIXER_ACT_KLT="${COBRA_LLM_MIXER_ACT_KLT:-0}"
+  export COBRA_LLM_MIXER_ACT_KLT="${COBRA_LLM_MIXER_ACT_KLT:-1}"
   if [[ "${COBRA_LLM_MIXER_ACT_KLT}" == "1" ]]; then
     export ACT_KLT_OUTPROJ_IN="${ACT_KLT_OUTPROJ_IN:-${COBRA_1115_ROOT}/outputs/quantize/act_klt_outproj_in_bs${COBRA_LLM_MIXER_BLOCK}/act_klt_outproj_in.pt}"
   fi
@@ -356,3 +337,4 @@ PY
   echo "[STEP] Score finished for DATASET_KEY=${DATASET_KEY}"
 fi
 echo "[INFO] vlm-evaluation script completed."
+

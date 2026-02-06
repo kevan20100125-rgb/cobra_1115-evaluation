@@ -1,21 +1,19 @@
 """
-quant_cobra.py — Quantized Cobra Adapter (Stage-1 Only: Weight-Only Fake-Quant)
+quant_cobra.py — Quantized Cobra Adapter (BITS-driven PTQ entry)
 
-This adapter wires vlm-evaluation to cobra_1115's Stage-1 PTQ baseline:
+This adapter wires vlm-evaluation to cobra_1115's PTQ runtime.
 
-Stage 1 guarantees:
-  - weights are fake-quantized (W8/W4/W2)
-  - activations remain float (no pct_hi_lo, no activation calibration)
-  - no rotation / no fusion side-effects
+Key behavior:
+  - The quant "BITS" spec is treated as a single source of truth:
+      * Prefer env var BITS (passed through as-is; e.g., W4, W4A8, A8)
+      * Fallback to parsing model_id "-ptq-<bits>-" suffix for backward compatibility
+  - Backend routing:
+      * model_id ending with "-fake" => backend="fake"
+      * otherwise => backend="float" (falls back to CobraVLM.load)
 
-Supported quant model_id forms:
-  - cobra+3b-ptq-w8-fake
-  - cobra+3b-ptq-w4-fake
-  - cobra+3b-ptq-w2-fake
-
-Legacy compatibility (accepted but treated as Stage 1 weight-only):
-  - cobra+3b-ptq-w8a8-fake
-  - cobra+3b-ptq-w4a4-fake
+Notes:
+  - This file does NOT implement activation quant; it only forwards BITS.
+  - No fail-fast or warning for unimplemented A-quant spec (per user request).
 """
 
 from __future__ import annotations
@@ -23,9 +21,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Optional, Tuple
 import os
-import re
 
-import torch
+import torch  # noqa: F401 (kept for parity; some repos expect torch import here)
 import torch.nn as nn
 from PIL.Image import Image  # noqa: F401 (kept for interface parity)
 
@@ -42,20 +39,20 @@ overwatch = initialize_overwatch(__name__)
 # Helpers
 # -----------------------------------------------------------------------------
 
-_BITS_RE_STAGE1 = re.compile(r"^w(?P<w>\d+)(?:a(?P<a>\d+))?$", re.IGNORECASE)
-
-
-def _parse_model_id(model_id: str) -> Tuple[str, Optional[int], str]:
+def _parse_model_id_base_and_backend(model_id: str) -> Tuple[str, str, Optional[str]]:
     """
     Returns:
-      base_id:  e.g. "cobra+3b"
-      w_bits:   2/4/8 or None (None => float fallback)
-      backend:  "fake" | "float"
+      base_id:     e.g. "cobra+3b"
+      backend:     "fake" | "float"
+      bits_hint:   optional bits string extracted from model_id suffix after "-ptq-"
+                  (e.g., "w8", "w4a8", "a8"), WITHOUT validation.
+                  Only used as fallback when env BITS is unset.
 
-    Accepted:
+    Accepted examples:
       cobra+3b
       cobra+3b-ptq-w8-fake
-      cobra+3b-ptq-w8a8-fake  (legacy; A ignored)
+      cobra+3b-ptq-w8a8-fake
+      cobra+3b-ptq-a8-fake
     """
     lower = model_id.lower()
 
@@ -68,23 +65,38 @@ def _parse_model_id(model_id: str) -> Tuple[str, Optional[int], str]:
 
     lower2 = base_for_bits.lower()
     if "-ptq-" not in lower2:
-        return base_for_bits, None, "float"
+        # No PTQ suffix; treat as float-ish base id.
+        return base_for_bits, backend, None
 
     idx = lower2.index("-ptq-")
     base_id = base_for_bits[:idx]
-    suffix = base_for_bits[idx + len("-ptq-") :]  # e.g. "w8" or "w8a8"
+    bits_hint = base_for_bits[idx + len("-ptq-") :].strip()  # e.g. "w8" or "w4a8" or "a8"
+    return base_id, backend, bits_hint or None
 
-    m = _BITS_RE_STAGE1.fullmatch(suffix.strip())
-    if not m:
-        raise ValueError(
-            f"Invalid PTQ bits in model_id={model_id!r}; expected -ptq-w8(-fake) etc."
-        )
 
-    w_bits = int(m.group("w"))
-    if w_bits not in (2, 4, 8):
-        raise ValueError(f"Unsupported weight bits W{w_bits}; Stage 1 supports W8/W4/W2.")
+def _resolve_bits_spec(model_id: str) -> Optional[str]:
+    """
+    Resolve BITS spec with precedence:
+      1) env var BITS (passed through as-is)
+      2) model_id "-ptq-<bits>-" suffix (lower/upper preserved? we normalize to upper)
+      3) None (no bits specified)
 
-    return base_id, w_bits, backend
+    IMPORTANT:
+      - No validation, no warning, no fail-fast.
+      - Returns string like "W8", "W4A8", "A8" when possible.
+    """
+    env_bits = os.environ.get("BITS", "").strip()
+    if env_bits:
+        return env_bits
+
+    base_id, backend, bits_hint = _parse_model_id_base_and_backend(model_id)
+    if not bits_hint:
+        return None
+
+    # Normalize model_id hint to a canonical-looking form:
+    #  - allow "w4a8" -> "W4A8"
+    #  - allow "a8"   -> "A8"
+    return bits_hint.upper()
 
 
 # -----------------------------------------------------------------------------
@@ -92,7 +104,7 @@ def _parse_model_id(model_id: str) -> Tuple[str, Optional[int], str]:
 # -----------------------------------------------------------------------------
 
 class QuantizedCobraVLM(CobraVLM):
-    """Quantized Cobra VLM adapter (Stage-1 only)."""
+    """Quantized Cobra VLM adapter."""
 
     def __init__(
         self,
@@ -110,23 +122,21 @@ class QuantizedCobraVLM(CobraVLM):
     ) -> None:
         self.raw_model_id = model_id
 
-        base_id, w_bits, backend = _parse_model_id(model_id)
+        base_id, backend, _bits_hint = _parse_model_id_base_and_backend(model_id)
 
         self.base_model_id = base_id
-        self.w_bits = w_bits
         self.quant_backend = backend
 
-        if w_bits is None:
-            self.quant_mode = quant_mode or "float"
-        else:
-            self.quant_mode = f"W{w_bits}"  # Stage 1: weight-only
+        bits_spec = _resolve_bits_spec(model_id)
+        self.bits_spec = bits_spec  # may be None
+        self.quant_mode = quant_mode or (bits_spec if bits_spec is not None else "float")
 
         overwatch.info(
-            "QuantizedCobraVLM(Stage1) | raw_id=%s | base_id=%s | w_bits=%s | backend=%s | run_dir=%s",
+            "QuantizedCobraVLM| raw_id=%s | base_id=%s | backend=%s | bits=%s | run_dir=%s",
             model_id,
             self.base_model_id,
-            str(self.w_bits) if self.w_bits is not None else "<none>",
             self.quant_backend,
+            self.bits_spec if self.bits_spec is not None else "<none>",
             str(run_dir) if run_dir else "<none>",
         )
 
@@ -150,11 +160,15 @@ class QuantizedCobraVLM(CobraVLM):
 
     def load(self) -> Tuple[nn.Module, Tokenizer, ImageProcessor]:
         """
-        Stage 1 behavior:
-          - float fallback if no PTQ bits or backend=float
-          - fake-quant weight-only if backend=fake and w_bits in {2,4,8}
+        Behavior:
+          - float path if backend=float
+          - fake path if backend=fake (forwards BITS spec as-is to cobra runtime)
+
+        Notes:
+          - This adapter does NOT enforce W-only. A bits may be present and are forwarded.
+          - No fail-fast/warning if A-quant isn't implemented yet (per user request).
         """
-        if self.w_bits is None or self.quant_backend == "float":
+        if self.quant_backend == "float":
             overwatch.info("[QuantizedCobraVLM] float path")
             return super().load()
 
@@ -166,6 +180,8 @@ class QuantizedCobraVLM(CobraVLM):
 
         if self.run_dir is None:
             default_dir = Path("/work/asdf1234/cobra_1115")
+            # Keep existing behavior: pick a default without failing.
+            # (User requested no warning for bits; run_dir warning is acceptable but keep it anyway.)
             overwatch.warning("QuantizedCobraVLM: run_dir=None; using default=%s", str(default_dir))
             self.run_dir = default_dir
 
@@ -174,17 +190,22 @@ class QuantizedCobraVLM(CobraVLM):
         # Ensure cobra.load uses the base float id
         os.environ.setdefault("COBRA_MODEL_ID_OR_PATH", self.base_model_id)
 
-        bits = f"W{self.w_bits}"
+        # Prefer resolved bits; if None, fall back to float path (no bits specified).
+        if not self.bits_spec:
+            overwatch.info("[QuantizedCobraVLM] fake backend but bits unspecified; falling back to float path")
+            return super().load()
+
+        bits = self.bits_spec
 
         overwatch.info(
-            "[QuantizedCobraVLM] Stage-1 fake-quant: base_id=%s, bits=%s",
+            "[QuantizedCobraVLM] PTQ load: base_id=%s, bits=%s, backend=fake",
             self.base_model_id,
             bits,
         )
 
         vlm = load_quantized_cobra_vlm(
-            bits=bits,
-            pct_hi_lo_path=None,  # Stage 1: always None
+            bits=bits,               # pass-through (e.g., W4, W4A8, A8)
+            pct_hi_lo_path=None,     # Always None from vlm-evaluation side
             hf_token=self.hf_token,
             base_dtype=self.dtype,
             device=self.distributed_state.device,
@@ -202,11 +223,11 @@ class QuantizedCobraVLM(CobraVLM):
 
     def _post_load_quant_sanity_check(self) -> None:
         overwatch.debug(
-            "[post_load] raw_id=%s | base_id=%s | w_bits=%s | backend=%s | quant_mode=%s",
+            "[post_load] raw_id=%s | base_id=%s | backend=%s | bits=%s | quant_mode=%s",
             self.raw_model_id,
             self.base_model_id,
-            str(self.w_bits) if self.w_bits is not None else "<none>",
             self.quant_backend,
+            self.bits_spec if self.bits_spec is not None else "<none>",
             self.quant_mode,
         )
 
